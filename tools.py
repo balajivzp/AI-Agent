@@ -99,6 +99,52 @@ def get_refund_policy(conn, args, assigned_ticket_id):
         return {"error": "Choose a plan from basic, pro, or enterprise."}
     return {"plan": plan, "policy": REFUND_POLICIES[plan]}
 
+MAX_REPLY_LENGTH = 1500
+
+
+def send_reply(conn, args, assigned_ticket_id):
+    """Say 'propose' so Gemini knows terminal approval controls the write."""
+    ticket_id = args["ticket_id"]
+    message = args["message"]
+
+    if type(ticket_id) is not int or ticket_id != assigned_ticket_id:
+        return {"error": f"Use the assigned integer ticket_id {assigned_ticket_id}."}
+
+    if not isinstance(message, str) or "\x00" in message:
+        return {"error": "The reply must be text without null characters."}
+
+    message = message.strip()
+    if not 1 <= len(message) <= MAX_REPLY_LENGTH:
+        return {"error": f"Write a reply between 1 and {MAX_REPLY_LENGTH} characters."}
+
+    print(f"\nProposed reply for ticket {ticket_id}\n{message!r}")
+    try:
+        approved = input("Type yes to save this reply, or press Enter to reject: ")
+    except EOFError:
+        approved = ""
+
+    if approved.strip().lower() != "yes":
+        print("Reply rejected. No reply saved.")
+        return {
+            "status": "rejected",
+            "message": "The reviewer declined this draft. Revise it before proposing again.",
+        }
+
+    row = conn.execute(
+        """
+        UPDATE tickets
+        SET reply_message = %s, status = 'replied'
+        WHERE id = %s AND status = 'open'
+        RETURNING id
+        """,
+        (message, ticket_id),
+    ).fetchone()
+
+    if row is None:
+        return {"error": f"Ticket {ticket_id} is no longer open. Stop proposing replies."}
+
+    return {"status": "replied", "ticket_id": ticket_id}
+
 
 def declare(name, description, properties, required):
     return types.FunctionDeclaration(
@@ -140,6 +186,16 @@ DECLARATIONS = {
         {"plan": {"type": "string", "enum": list(REFUND_POLICIES)}},
         ["plan"],
     ),
+        "send_reply": declare(
+        "send_reply",
+        "Propose a customer-facing reply for the assigned ticket. "
+        "A human must approve it before it is saved.",
+        {
+            "ticket_id": {"type": "integer"},
+            "message": {"type": "string", "maxLength": MAX_REPLY_LENGTH},
+        },
+        ["ticket_id", "message"],
+    ),
 }
 
 HANDLERS = {
@@ -147,6 +203,7 @@ HANDLERS = {
     "search_tickets": search_tickets,
     "get_customer_history": get_customer_history,
     "get_refund_policy": get_refund_policy,
+    "send_reply": send_reply,
 }
 
 

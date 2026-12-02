@@ -23,8 +23,11 @@ sign-in page. For a known workaround or product navigation question,
 search resolved tickets. For a refund-policy question, look up the
 customer's actual plan and use that policy in your answer.
 
-Finish with a short customer-facing draft. If the request needs human
-investigation, briefly explain why it should be escalated.
+For tickets you can answer, call send_reply with a short customer-facing
+draft. Acknowledge feature requests without promising a release date.
+If the reviewer rejects a draft, revise it before calling send_reply again.
+If the ticket is already closed or needs human investigation, finish with
+a brief explanation for the operator.
 """
 
 
@@ -139,6 +142,11 @@ def run_agent(client, conn, ticket_id, max_iterations, token_budget, impossible)
                     )
                 )
             )
+            if call.name == "send_reply" and result.get("status") == "replied":
+                messages.append(types.Content(role="user", parts=tool_results))
+                print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")
+                print(f"Stopped after saving the approved reply for ticket {ticket_id}.")
+                return
 
         messages.append(types.Content(role="user", parts=tool_results))
         print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")

@@ -27,3 +27,5 @@ CREATE TABLE IF NOT EXISTS ticket_history (
     resolved_at timestamptz NOT NULL,
     FOREIGN KEY (ticket_id, customer_id) REFERENCES tickets(id, customer_id)
 );
+
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS reply_message text;
