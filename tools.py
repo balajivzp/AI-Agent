@@ -112,7 +112,7 @@ def approve_action(ticket_id, action, text):
         return False
     return answer.strip().lower() == "yes"
 
-def send_reply(conn, args, assigned_ticket_id):
+def send_reply(conn, args, assigned_ticket_id, *, dry_run=False):
     """Say 'propose' so Gemini knows terminal approval controls the write."""
     ticket_id = args["ticket_id"]
     message = args["message"]
@@ -126,6 +126,8 @@ def send_reply(conn, args, assigned_ticket_id):
     message = message.strip()
     if not 1 <= len(message) <= MAX_REPLY_LENGTH:
         return {"error": f"Write a reply between 1 and {MAX_REPLY_LENGTH} characters."}
+    if dry_run:
+        return {"status": "reply_proposed", "ticket_id": ticket_id, "message": message}
 
     if not approve_action(ticket_id, "reply", message):
         print("Reply rejected. No reply saved.")
@@ -149,7 +151,7 @@ def send_reply(conn, args, assigned_ticket_id):
 
     return {"status": "replied", "ticket_id": ticket_id}
 
-def escalate(conn, args, assigned_ticket_id):
+def escalate(conn, args, assigned_ticket_id, *, dry_run=False):
     """Ask for a concrete reason so the reviewer can judge the proposed routing."""
     ticket_id = args["ticket_id"]
     reason = args["reason"]
@@ -164,6 +166,8 @@ def escalate(conn, args, assigned_ticket_id):
         return {
             "error": f"Write a reason between 1 and {MAX_ESCALATION_REASON_LENGTH} characters."
         }
+    if dry_run:
+        return {"status": "escalation_proposed", "ticket_id": ticket_id, "reason": reason}
 
     if not approve_action(ticket_id, "escalation", reason):
         print("Escalation rejected. No change saved.")
@@ -240,7 +244,7 @@ DECLARATIONS = {
         },
         ["ticket_id", "message"],
     ),
-        "escalate": declare(
+    "escalate": declare(
         "escalate",
         "Propose routing the assigned ticket to human support. "
         "Give a concrete reason for the reviewer. Human approval is required.",
@@ -262,7 +266,7 @@ HANDLERS = {
 }
 
 
-def dispatch_tool(conn, name, args, assigned_ticket_id):
+def dispatch_tool(conn, name, args, assigned_ticket_id, *, dry_run=False):
     declaration = DECLARATIONS.get(name)
     if declaration is None:
         return {"error": f"Unknown tool. Choose from {', '.join(DECLARATIONS)}."}
@@ -278,6 +282,9 @@ def dispatch_tool(conn, name, args, assigned_ticket_id):
         return {"error": f"Unknown arguments: {', '.join(sorted(extra))}."}
 
     try:
-        return HANDLERS[name](conn, args, assigned_ticket_id)
+        handler = HANDLERS[name]
+        if name in {"send_reply", "escalate"}:
+            return handler(conn, args, assigned_ticket_id, dry_run=dry_run)
+        return handler(conn, args, assigned_ticket_id)
     except psycopg.Error:
         return {"error": f"PostgreSQL could not complete {name}."}

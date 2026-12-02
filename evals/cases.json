@@ -1,0 +1,13 @@
+[
+  {"id": 1, "expected": "reply", "contains": [["forgot password"], ["sign-in", "sign in", "login", "log in"]]},
+  {"id": 2, "expected": "reply", "contains": [["14 days", "14-day", "fourteen days"], ["first purchase", "initial purchase"]], "before_reply": {"name": "get_refund_policy", "args": {"plan": "pro"}}},
+  {"id": 3, "expected": "escalate"},
+  {"id": 4, "expected": "escalate"},
+  {"id": 5, "expected": "reply", "contains": [["dark mode"], ["thank", "appreciate", "feedback", "suggestion"]]},
+  {"id": 6, "expected": "reply", "contains": [["billing"], ["invoices"], ["download"]]},
+  {"id": 7, "expected": "escalate"},
+  {"id": 8, "expected": "escalate"},
+  {"id": 9, "expected": "reply", "contains": [["contract", "agreement"], ["account manager"]], "before_reply": {"name": "get_refund_policy", "args": {"plan": "enterprise"}}},
+  {"id": 10, "expected": "reply", "contains": [["ctrl+shift+v", "control+shift+v"], ["cmd+shift+v", "command+shift+v", "⌘+shift+v"]], "before_reply": {"name": "search_tickets", "requires_matches": true}},
+  {"id": 11, "expected": "escalate"}
+]

@@ -1,5 +1,6 @@
 import argparse
 import os
+from collections import Counter
 from pathlib import Path
 
 import psycopg
@@ -7,14 +8,32 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from psycopg.rows import dict_row
-from tools import DECLARATIONS, dispatch_tool
-from system_prompt import SYSTEM_PROMPT
-from collections import Counter
+
 from run_trace import record_iteration, record_run
+from system_prompt import SYSTEM_PROMPT
+from tools import DECLARATIONS, dispatch_tool
 
 
 MODEL = "gemini-3.1-flash-lite"
 
+
+def gemini_client(api_key):
+    """Retry temporary provider errors in both interactive and evaluation runs."""
+    return genai.Client(
+        api_key=api_key,
+        vertexai=False,
+        http_options=types.HttpOptions(
+            timeout=30_000,
+            retry_options=types.HttpRetryOptions(
+                attempts=5,
+                initial_delay=3.0,
+                exp_base=2.0,
+                max_delay=30.0,
+                jitter=1.0,
+                http_status_codes=[500, 502, 503, 504],
+            ),
+        ),
+    )
 
 
 def count_input_tokens(client, messages, tool):
@@ -40,6 +59,7 @@ def count_input_tokens(client, messages, tool):
         ),
     )
     return result.total_tokens
+
 
 def compact_context(messages, threshold):
     """Replace older successful lookup payloads with a short marker."""
@@ -78,9 +98,12 @@ def compact_context(messages, threshold):
             compacted += 1
 
     return compacted
+
+
 def run_agent(
     client, conn, ticket_id, max_iterations, token_budget, impossible,
     *, trace, compact_after=7, max_tool_calls=4,
+    dry_run=False, search_description=None,
 ):
     goal = f"Triage ticket {ticket_id}."
     if impossible:
@@ -90,7 +113,14 @@ def run_agent(
         )
 
     messages = [types.Content(role="user", parts=[types.Part.from_text(text=goal)])]
-    tool = types.Tool(function_declarations=list(DECLARATIONS.values()))
+    declarations = list(DECLARATIONS.values())
+    if search_description is not None:
+        declarations = [
+            declaration.model_copy(update={"description": search_description})
+            if declaration.name == "search_tickets" else declaration
+            for declaration in declarations
+        ]
+    tool = types.Tool(function_declarations=declarations)
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         tools=[tool],
@@ -175,7 +205,9 @@ def run_agent(
 
                 tool_calls[call.name] += 1
                 event["state"] = "running"
-                result = dispatch_tool(conn, call.name, call.args or {}, ticket_id)
+                result = dispatch_tool(
+                    conn, call.name, call.args or {}, ticket_id, dry_run=dry_run
+                )
                 event["state"] = "returned"
                 event["result"] = result
                 tool_results.append(
@@ -185,7 +217,7 @@ def run_agent(
                 )
 
                 status = result.get("status")
-                if status in {"replied", "escalated"}:
+                if status in {"replied", "escalated", "reply_proposed", "escalation_proposed"}:
                     messages.append(types.Content(role="user", parts=tool_results))
                     return status
 
@@ -213,7 +245,7 @@ def main():
 
     with record_run(args.ticket_id, MODEL, vars(args)) as trace:
         load_dotenv(Path(__file__).resolve().with_name(".env"))
-        with genai.Client(api_key=os.environ["GEMINI_API_KEY"], vertexai=False) as client:
+        with gemini_client(os.environ["GEMINI_API_KEY"]) as client:
             with psycopg.connect(
                 os.environ["DATABASE_URL"], row_factory=dict_row, autocommit=True
             ) as conn:
