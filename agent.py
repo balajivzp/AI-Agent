@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from tools import DECLARATIONS, dispatch_tool
 from system_prompt import SYSTEM_PROMPT
 from collections import Counter
+from run_trace import record_iteration, record_run
 
 
 MODEL = "gemini-3.1-flash-lite"
@@ -79,7 +80,7 @@ def compact_context(messages, threshold):
     return compacted
 def run_agent(
     client, conn, ticket_id, max_iterations, token_budget, impossible,
-    compact_after=7, max_tool_calls=4,
+    *, trace, compact_after=7, max_tool_calls=4,
 ):
     goal = f"Triage ticket {ticket_id}."
     if impossible:
@@ -96,98 +97,101 @@ def run_agent(
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
     if impossible:
-        # Force a read on every turn so the cap demo is repeatable.
         config.tool_config = types.ToolConfig(
             function_calling_config=types.FunctionCallingConfig(
                 mode="ANY", allowed_function_names=["get_ticket"]
             )
         )
+
     tool_calls = Counter()
-    total_tokens = 0
-    for iteration in range(1, max_iterations + 1):
-        compacted = compact_context(messages, compact_after)
-        if compacted:
-            print(f"Iteration {iteration} | compacted {compacted} older tool result(s)")
-        input_tokens = count_input_tokens(client, messages, tool)
-        if input_tokens is None:
-            print("Stopped because Gemini did not return an input token count.")
-            return
 
-        remaining = token_budget - total_tokens - input_tokens
-        if remaining <= 0:
-            print(f"Stopped at the token budget before generation {iteration}.")
-            return
+    for number in range(1, max_iterations + 1):
+        with record_iteration(trace, number, messages) as step:
+            step["compacted_results"] = compact_context(messages, compact_after)
+            if step["compacted_results"]:
+                print(f"Iteration {number} | compacted {step['compacted_results']} older result(s)")
 
-        config.max_output_tokens = min(512, remaining)
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=messages,
-            config=config,
-        )
+            input_tokens = count_input_tokens(client, messages, tool)
+            step["preflight_input_tokens"] = input_tokens
+            if input_tokens is None:
+                return "input_token_count_unavailable"
 
-        usage = response.usage_metadata
-        if usage is None or usage.total_token_count is None:
-            print("Stopped because Gemini did not report token usage.")
-            return
+            remaining = token_budget - trace["total_tokens"] - input_tokens
+            if remaining <= 0:
+                return "token_budget_before_generation"
 
-        total_tokens += usage.total_token_count
-        if total_tokens >= token_budget:
-            print(f"Stopped at the token budget after {total_tokens} tokens.")
-            return
-
-        candidates = response.candidates or []
-        if not candidates or not candidates[0].content:
-            print("Stopped because Gemini returned no usable response.")
-            return
-
-        # Keep the original model turn, including any Gemini thought signatures.
-        model_turn = candidates[0].content
-        messages.append(model_turn)
-        calls = [
-            part.function_call
-            for part in (model_turn.parts or [])
-            if part.function_call is not None
-        ]
-
-        if not calls:
-            print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")
-            if response.text:
-                print(f"\nDraft reply\n{response.text}")
-                print("Stopped on final text.")
-            else:
-                print("Stopped because Gemini returned neither a tool call nor final text.")
-            return
-
-        tool_results = []
-        for call in calls:
-            print(f"Gemini requested {call.name} with {call.args}")
-            if tool_calls[call.name] >= max_tool_calls:
-                print(
-                    f"Stopped at the per-tool cap for {call.name} "
-                    f"({max_tool_calls} calls)."
-                )
-                return
-
-            tool_calls[call.name] += 1
-            result = dispatch_tool(conn, call.name, call.args or {}, ticket_id)
-            tool_results.append(
-                types.Part(
-                    function_response=types.FunctionResponse(
-                        name=call.name, id=call.id, response=result
-                    )
-                )
+            config.max_output_tokens = min(512, remaining)
+            response = client.models.generate_content(
+                model=MODEL, contents=messages, config=config,
             )
-            status = result.get("status")
-            if status in {"replied", "escalated"}:
-                messages.append(types.Content(role="user", parts=tool_results))
-                print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")
-                print(f"Stopped after recording ticket {ticket_id} as {status}.")
-                return
 
-        messages.append(types.Content(role="user", parts=tool_results))
-        print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")
+            candidates = response.candidates or []
+            model_turn = candidates[0].content if candidates else None
+            calls = [
+                part.function_call
+                for part in (model_turn.parts or [])
+                if part.function_call is not None
+            ] if model_turn is not None else []
 
-    print(f"Stopped at the iteration cap ({max_iterations}).")
+            for call in calls:
+                step["tools"].append({
+                    "name": call.name,
+                    "args": call.args or {},
+                    "state": "not_run",
+                    "result": None,
+                })
+
+            usage = response.usage_metadata
+            if usage is None or usage.total_token_count is None:
+                return "usage_unavailable"
+
+            step["tokens_used"] = usage.total_token_count
+            step["input_tokens"] = usage.prompt_token_count or 0
+            step["output_tokens"] = step["tokens_used"] - step["input_tokens"]
+            trace["total_tokens"] += step["tokens_used"]
+            if trace["total_tokens"] >= token_budget:
+                return "token_budget_after_generation"
+
+            if model_turn is None:
+                return "empty_response"
+
+            # Preserve Gemini's original turn and any thought signatures.
+            messages.append(model_turn)
+            if not calls:
+                step["final_text"] = response.text
+                if step["final_text"]:
+                    print(f"\nFinal text\n{step['final_text']}")
+                    return "final_text"
+                return "empty_response"
+
+            tool_results = []
+            for call, event in zip(calls, step["tools"]):
+                print(f"Gemini requested {call.name} with {call.args}")
+                if tool_calls[call.name] >= max_tool_calls:
+                    event["state"] = "blocked"
+                    event["result"] = {"error": f"Per-tool cap reached ({max_tool_calls} calls)."}
+                    print(f"Stopped at the per-tool cap for {call.name} ({max_tool_calls} calls).")
+                    return "per_tool_cap"
+
+                tool_calls[call.name] += 1
+                event["state"] = "running"
+                result = dispatch_tool(conn, call.name, call.args or {}, ticket_id)
+                event["state"] = "returned"
+                event["result"] = result
+                tool_results.append(
+                    types.Part(function_response=types.FunctionResponse(
+                        name=call.name, id=call.id, response=result,
+                    ))
+                )
+
+                status = result.get("status")
+                if status in {"replied", "escalated"}:
+                    messages.append(types.Content(role="user", parts=tool_results))
+                    return status
+
+            messages.append(types.Content(role="user", parts=tool_results))
+
+    return "iteration_cap"
 
 
 def main():
@@ -207,17 +211,20 @@ def main():
     if args.max_tool_calls < 1:
         parser.error("--max-tool-calls must be positive.")
 
-    load_dotenv(Path(__file__).resolve().with_name(".env"))
-    with genai.Client(api_key=os.environ["GEMINI_API_KEY"], vertexai=False) as client:
-        with psycopg.connect(
-            os.environ["DATABASE_URL"], row_factory=dict_row, autocommit=True
-        ) as conn:
-            run_agent(
-                client, conn, args.ticket_id,
-                args.max_iterations, args.token_budget, args.impossible,
-                compact_after=args.compact_after,
-                max_tool_calls=args.max_tool_calls,
-            )
+    with record_run(args.ticket_id, MODEL, vars(args)) as trace:
+        load_dotenv(Path(__file__).resolve().with_name(".env"))
+        with genai.Client(api_key=os.environ["GEMINI_API_KEY"], vertexai=False) as client:
+            with psycopg.connect(
+                os.environ["DATABASE_URL"], row_factory=dict_row, autocommit=True
+            ) as conn:
+                trace["stop_reason"] = run_agent(
+                    client, conn, args.ticket_id,
+                    args.max_iterations, args.token_budget, args.impossible,
+                    trace=trace,
+                    compact_after=args.compact_after,
+                    max_tool_calls=args.max_tool_calls,
+                )
+        print(f"Stop reason: {trace['stop_reason']}")
 
 
 if __name__ == "__main__":
