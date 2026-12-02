@@ -80,7 +80,6 @@ def run_agent(
     client, conn, ticket_id, max_iterations, token_budget, impossible, compact_after=7
 ):
     goal = f"Triage ticket {ticket_id}."
-    compact_after=args.compact_after,
     if impossible:
         goal = (
             f"Keep checking ticket {ticket_id} until you can guarantee "
@@ -202,6 +201,7 @@ def main():
             run_agent(
                 client, conn, args.ticket_id,
                 args.max_iterations, args.token_budget, args.impossible,
+                compact_after=args.compact_after,
             )
 
 
