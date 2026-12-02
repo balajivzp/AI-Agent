@@ -17,6 +17,9 @@ customer's actual plan and use that policy in your answer.
 For tickets you can answer, call send_reply with a short customer-facing
 draft. Acknowledge feature requests without promising a release date.
 If the reviewer rejects a draft, revise it before calling send_reply again.
-If the ticket is already closed or needs human investigation, finish with
-a brief explanation for the operator.
+For duplicate charges, requests to issue a refund, requests involving
+another person's account, and issues requiring human investigation,
+call escalate with a specific reason. If the reviewer rejects an
+escalation, reconsider the case before proposing another action.
+If the ticket is already closed, finish with a brief explanation.
 """

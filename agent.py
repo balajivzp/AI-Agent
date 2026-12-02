@@ -9,6 +9,7 @@ from google.genai import types
 from psycopg.rows import dict_row
 from tools import DECLARATIONS, dispatch_tool
 from system_prompt import SYSTEM_PROMPT
+from collections import Counter
 
 
 MODEL = "gemini-3.1-flash-lite"
@@ -77,7 +78,8 @@ def compact_context(messages, threshold):
 
     return compacted
 def run_agent(
-    client, conn, ticket_id, max_iterations, token_budget, impossible, compact_after=7
+    client, conn, ticket_id, max_iterations, token_budget, impossible,
+    compact_after=7, max_tool_calls=4,
 ):
     goal = f"Triage ticket {ticket_id}."
     if impossible:
@@ -100,7 +102,7 @@ def run_agent(
                 mode="ANY", allowed_function_names=["get_ticket"]
             )
         )
-
+    tool_calls = Counter()
     total_tokens = 0
     for iteration in range(1, max_iterations + 1):
         compacted = compact_context(messages, compact_after)
@@ -159,6 +161,14 @@ def run_agent(
         tool_results = []
         for call in calls:
             print(f"Gemini requested {call.name} with {call.args}")
+            if tool_calls[call.name] >= max_tool_calls:
+                print(
+                    f"Stopped at the per-tool cap for {call.name} "
+                    f"({max_tool_calls} calls)."
+                )
+                return
+
+            tool_calls[call.name] += 1
             result = dispatch_tool(conn, call.name, call.args or {}, ticket_id)
             tool_results.append(
                 types.Part(
@@ -167,10 +177,11 @@ def run_agent(
                     )
                 )
             )
-            if call.name == "send_reply" and result.get("status") == "replied":
+            status = result.get("status")
+            if status in {"replied", "escalated"}:
                 messages.append(types.Content(role="user", parts=tool_results))
                 print(f"Iteration {iteration} | messages={len(messages)} | tokens={total_tokens}")
-                print(f"Stopped after saving the approved reply for ticket {ticket_id}.")
+                print(f"Stopped after recording ticket {ticket_id} as {status}.")
                 return
 
         messages.append(types.Content(role="user", parts=tool_results))
@@ -186,12 +197,15 @@ def main():
     parser.add_argument("--token-budget", type=int, default=8000)
     parser.add_argument("--impossible", action="store_true")
     parser.add_argument("--compact-after", type=int, default=7)
+    parser.add_argument("--max-tool-calls", type=int, default=4)
     args = parser.parse_args()
 
     if args.compact_after < 1:
         parser.error("--compact-after must be positive.")
     if min(args.ticket_id, args.max_iterations, args.token_budget) < 1:
         parser.error("Ticket ID, max iterations, and token budget must be positive.")
+    if args.max_tool_calls < 1:
+        parser.error("--max-tool-calls must be positive.")
 
     load_dotenv(Path(__file__).resolve().with_name(".env"))
     with genai.Client(api_key=os.environ["GEMINI_API_KEY"], vertexai=False) as client:
@@ -202,6 +216,7 @@ def main():
                 client, conn, args.ticket_id,
                 args.max_iterations, args.token_budget, args.impossible,
                 compact_after=args.compact_after,
+                max_tool_calls=args.max_tool_calls,
             )
 
 

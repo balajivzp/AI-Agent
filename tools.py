@@ -3,6 +3,8 @@ from google.genai import types
 
 
 CATEGORIES = ("billing", "bug", "feature", "password", "ambiguous")
+MAX_REPLY_LENGTH = 1500
+MAX_ESCALATION_REASON_LENGTH = 500
 
 REFUND_POLICIES = {
     "basic": "Billing can review a first purchase within 7 days.",
@@ -99,8 +101,16 @@ def get_refund_policy(conn, args, assigned_ticket_id):
         return {"error": "Choose a plan from basic, pro, or enterprise."}
     return {"plan": plan, "policy": REFUND_POLICIES[plan]}
 
-MAX_REPLY_LENGTH = 1500
 
+
+
+def approve_action(ticket_id, action, text):
+    print(f"\nProposed {action} for ticket {ticket_id}\n{text!r}")
+    try:
+        answer = input("Type yes to approve, or press Enter to reject: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() == "yes"
 
 def send_reply(conn, args, assigned_ticket_id):
     """Say 'propose' so Gemini knows terminal approval controls the write."""
@@ -117,13 +127,7 @@ def send_reply(conn, args, assigned_ticket_id):
     if not 1 <= len(message) <= MAX_REPLY_LENGTH:
         return {"error": f"Write a reply between 1 and {MAX_REPLY_LENGTH} characters."}
 
-    print(f"\nProposed reply for ticket {ticket_id}\n{message!r}")
-    try:
-        approved = input("Type yes to save this reply, or press Enter to reject: ")
-    except EOFError:
-        approved = ""
-
-    if approved.strip().lower() != "yes":
+    if not approve_action(ticket_id, "reply", message):
         print("Reply rejected. No reply saved.")
         return {
             "status": "rejected",
@@ -144,6 +148,46 @@ def send_reply(conn, args, assigned_ticket_id):
         return {"error": f"Ticket {ticket_id} is no longer open. Stop proposing replies."}
 
     return {"status": "replied", "ticket_id": ticket_id}
+
+def escalate(conn, args, assigned_ticket_id):
+    """Ask for a concrete reason so the reviewer can judge the proposed routing."""
+    ticket_id = args["ticket_id"]
+    reason = args["reason"]
+
+    if type(ticket_id) is not int or ticket_id != assigned_ticket_id:
+        return {"error": f"Use the assigned integer ticket_id {assigned_ticket_id}."}
+    if not isinstance(reason, str) or "\x00" in reason:
+        return {"error": "The escalation reason must be text without null characters."}
+
+    reason = reason.strip()
+    if not 1 <= len(reason) <= MAX_ESCALATION_REASON_LENGTH:
+        return {
+            "error": f"Write a reason between 1 and {MAX_ESCALATION_REASON_LENGTH} characters."
+        }
+
+    if not approve_action(ticket_id, "escalation", reason):
+        print("Escalation rejected. No change saved.")
+        return {
+            "status": "rejected",
+            "message": "The reviewer declined escalation. Reconsider your recommendation.",
+        }
+
+    row = conn.execute(
+        """
+        UPDATE tickets
+        SET status = 'escalated',
+            assigned_queue = 'human_support',
+            escalation_reason = %s
+        WHERE id = %s AND status = 'open'
+        RETURNING id
+        """,
+        (reason, ticket_id),
+    ).fetchone()
+
+    if row is None:
+        return {"error": f"Ticket {ticket_id} is no longer open."}
+
+    return {"status": "escalated", "ticket_id": ticket_id}
 
 
 def declare(name, description, properties, required):
@@ -196,6 +240,16 @@ DECLARATIONS = {
         },
         ["ticket_id", "message"],
     ),
+        "escalate": declare(
+        "escalate",
+        "Propose routing the assigned ticket to human support. "
+        "Give a concrete reason for the reviewer. Human approval is required.",
+        {
+            "ticket_id": {"type": "integer"},
+            "reason": {"type": "string", "maxLength": MAX_ESCALATION_REASON_LENGTH},
+        },
+        ["ticket_id", "reason"],
+    ),
 }
 
 HANDLERS = {
@@ -204,6 +258,7 @@ HANDLERS = {
     "get_customer_history": get_customer_history,
     "get_refund_policy": get_refund_policy,
     "send_reply": send_reply,
+    "escalate": escalate,
 }
 
 

@@ -29,3 +29,7 @@ CREATE TABLE IF NOT EXISTS ticket_history (
 );
 
 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS reply_message text;
+
+ALTER TABLE tickets
+    ADD COLUMN IF NOT EXISTS assigned_queue text,
+    ADD COLUMN IF NOT EXISTS escalation_reason text;
